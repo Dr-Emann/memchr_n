@@ -112,6 +112,13 @@ Batching favors throughput, but can do extra work before returning an early matc
 haystacks, `memchr-n` may be slower than [`memchr`]. Relative performance depends on the CPU, byte set, haystack
 length, match density, and operation being performed.
 
+### Benchmarks
+
+The benchmarks in `benches/memchr_n.rs` compare `memchr-n` with [`memchr`]. Run them locally with `cargo bench`.
+They also run on every pull request with [CodSpeed](https://codspeed.io), which uses CPU simulation for stable
+results. To reproduce a CodSpeed measurement locally, install `cargo-codspeed` and the `codspeed` CLI, then run
+`cargo codspeed build -m simulation && codspeed run -m simulation -- cargo codspeed run -m simulation`.
+
 ## Safety
 
 The public API is safe: callers have no safety invariants to uphold. The library uses a small amount of `unsafe`
