@@ -216,38 +216,33 @@ fn tail_bits<K: Kernel>(kernel: &K, haystack: &[u8], tail: &[u8]) -> u64 {
     }
 }
 
-/// Returns match bits for a haystack shorter than [`WORD_BYTES`].
+/// Returns match bits for a haystack shorter than [`WORD_BYTES`], bit `i` for `haystack[i]`.
 ///
-/// Fixed-size copies of both ends avoid a `memcpy` call; overlapping bytes produce identical
-/// bits and are merged.
+/// Each loaded piece is shifted to its own lane before the kernel runs; overlapping bytes are
+/// ORed with identical copies of themselves, so lanes `0..len` hold exactly the haystack. The
+/// kernels mark each lane from that lane alone, so only the zero padding above `len` needs
+/// masking.
 #[inline]
 fn short_tail_bits<K: Kernel>(kernel: &K, haystack: &[u8]) -> u64 {
-    #[inline]
-    fn stage<const N: usize>(haystack: &[u8]) -> [u8; WORD_BYTES] {
-        const { assert!(N <= 8 / 2) }
-        debug_assert!(haystack.len() >= N);
+    let h = haystack;
+    let len = h.len();
+    debug_assert!(!h.is_empty() && len < WORD_BYTES);
 
-        let mut buf = [0; WORD_BYTES];
-        buf[..N].copy_from_slice(&haystack[..N]);
-        buf[N..2 * N].copy_from_slice(&haystack[haystack.len() - N..]);
-        buf
-    }
-
-    #[inline]
-    fn slide_ends(bits: u64, staged_len: usize, len: usize) -> u64 {
-        let keep_mask = !(u64::MAX << staged_len);
-        (bits & keep_mask) | (((bits >> staged_len) & keep_mask) << (len - staged_len))
-    }
-
-    let len = haystack.len();
-    debug_assert!(!haystack.is_empty() && len < WORD_BYTES);
-    let (buf, staged_len) = match len {
-        4.. => (stage::<4>(haystack), 4),
-        2..4 => (stage::<2>(haystack), 2),
-        0..2 => (stage::<1>(haystack), 1),
+    let word = match len {
+        4.. => {
+            let a = u32::from_le_bytes(*h.first_chunk::<4>().unwrap());
+            let b = u32::from_le_bytes(*h.last_chunk::<4>().unwrap());
+            // `b` lands on lanes `len - 4..len`, overlapping `a` with identical bytes.
+            u64::from(a) | u64::from(b) << (8 * (len - 4))
+        }
+        // Bytes `0`, `len / 2` and `len - 1` cover every byte of one to three, each on its own lane.
+        _ => {
+            let (mid, last) = (len / 2, len - 1);
+            u64::from(h[0]) | u64::from(h[mid]) << (8 * mid) | u64::from(h[last]) << (8 * last)
+        }
     };
-    let bits = movemask(kernel.matches(u64::from_le_bytes(buf)));
-    slide_ends(bits, staged_len, len)
+    // Padding lanes hold zero, which matches some sets (a zero needle, negated kernels).
+    movemask(kernel.matches(word)) & !(u64::MAX << len)
 }
 
 /// The [`ScanOps`] whose entry points run `K`.
@@ -310,6 +305,124 @@ mod tests {
                 marks |= ((expected >> i) & 1) << (i * 8 + 7);
             }
             assert_eq!(movemask(marks), expected, "marks {marks:#018x}");
+        }
+    }
+
+    /// Small deterministic PRNG for subset sampling.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn check_kernel<K: Kernel>(kernel: &K, name: &str) {
+        let (mut hits, mut misses) = (Vec::new(), Vec::new());
+        for byte in 0..=u8::MAX {
+            if kernel.matches_byte(byte) {
+                hits.push(byte);
+            } else {
+                misses.push(byte);
+            }
+        }
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut buffer = [0u8; 3 * WORD_BYTES];
+        for len in 1..WORD_BYTES {
+            // Every subset of `len` bytes, each with several hit and miss bytes, at several
+            // offsets inside a buffer whose surrounding bytes alternate between the classes.
+            for pattern in 0..1u64 << len {
+                for _ in 0..8 {
+                    let fill = rng.next() as u8;
+                    let start = (rng.next() % (2 * WORD_BYTES) as u64) as usize;
+                    buffer.fill(fill);
+                    for (i, byte) in buffer[start..start + len].iter_mut().enumerate() {
+                        let class = if pattern >> i & 1 == 1 {
+                            &hits
+                        } else {
+                            &misses
+                        };
+                        *byte = match class.len() {
+                            0 => fill,
+                            n => class[rng.next() as usize % n],
+                        };
+                    }
+                    let haystack = &buffer[start..start + len];
+                    let mut expected = 0;
+                    for (i, &byte) in haystack.iter().enumerate() {
+                        expected |= u64::from(kernel.matches_byte(byte)) << i;
+                    }
+                    assert_eq!(
+                        short_tail_bits(kernel, haystack),
+                        expected,
+                        "{name}: {haystack:02x?}"
+                    );
+                    assert_eq!(
+                        tail_bits(kernel, haystack, haystack),
+                        expected,
+                        "{name} tail_bits: {haystack:02x?}"
+                    );
+                    assert_eq!(
+                        count_all(haystack, kernel),
+                        expected.count_ones() as usize,
+                        "{name} count: {haystack:02x?}"
+                    );
+                }
+            }
+            // Edge bytes, including all-zero haystacks next to the zero padding.
+            for byte in [0, 1, 0x7F, 0x80, u8::MAX] {
+                let haystack = vec![byte; len];
+                let expected = if kernel.matches_byte(byte) {
+                    !(u64::MAX << len)
+                } else {
+                    0
+                };
+                assert_eq!(
+                    short_tail_bits(kernel, &haystack),
+                    expected,
+                    "{name}: {haystack:02x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_tail_bits_match_scalar_reference_for_every_kernel() {
+        use crate::bitset::{ByteRange, ByteSet};
+        use crate::search::BitsetLookup;
+
+        for needle in [0, 1, b'x', 0x7F, 0x80, u8::MAX] {
+            let other = needle ^ 0x55;
+            check_kernel(&kernels::AnyOf::new([needle]), "AnyOf<1>");
+            check_kernel(&kernels::AnyOf::new([needle, other]), "AnyOf<2>");
+            check_kernel(&kernels::AnyOf::new([needle, other, !needle]), "AnyOf<3>");
+            check_kernel(&kernels::NotByte::new(needle), "NotByte");
+        }
+        for (start, last) in [
+            (0, 0),
+            (0, 9),
+            (b'0', b'9'),
+            (0x70, 0x90),
+            (200, 255),
+            (255, 255),
+            (1, 254),
+            (0, 255),
+        ] {
+            check_kernel(
+                &kernels::OneRange::new(ByteRange { start, last }),
+                "OneRange",
+            );
+        }
+        for members in [&[0u8, 3, 31, 64, 129, 200, 251, 255][..], &[]] {
+            let mut set = ByteSet::new();
+            for &byte in members {
+                set.add(byte);
+            }
+            check_kernel(&BitsetLookup::new(set), "BitsetLookup");
+            check_kernel(&BitsetLookup::new(!set), "!BitsetLookup");
         }
     }
 }
