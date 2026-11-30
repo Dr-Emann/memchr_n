@@ -274,7 +274,7 @@ fn last_match_short<S: Simd, K: Kernel>(simd: S, haystack: &[u8], kernel: &K) ->
 /// [`first_match`] for a haystack shorter than one [`CHUNK_BYTES`].
 ///
 /// Overlapping front and back vectors avoid a loop. Sub-vector haystacks use a scalar probe
-/// followed by staged ends.
+/// followed by [`short_tail_bits`].
 #[inline(always)]
 fn first_match_short<S: Simd, K: Kernel>(simd: S, haystack: &[u8], kernel: &K) -> Option<usize> {
     debug_assert!(haystack.len() < CHUNK_BYTES);
@@ -324,16 +324,8 @@ fn first_match_short<S: Simd, K: Kernel>(simd: S, haystack: &[u8], kernel: &K) -
         return None;
     }
 
-    // Keep staged ends separate so each half retains its original offset.
-    let rest = &haystack[PROBE_BYTES..];
-    let (bits, staged_len) = staged_ends_bits(simd, kernel, rest);
-    let keep_mask = !(u64::MAX << staged_len);
-    let front = bits & keep_mask;
-    if front != 0 {
-        return Some(PROBE_BYTES + front.trailing_zeros() as usize);
-    }
-    let back = (bits >> staged_len) & keep_mask;
-    (back != 0).then(|| len - staged_len + back.trailing_zeros() as usize)
+    let bits = short_tail_bits(simd, kernel, &haystack[PROBE_BYTES..]);
+    (bits != 0).then(|| PROBE_BYTES + bits.trailing_zeros() as usize)
 }
 
 #[inline(always)]
@@ -461,59 +453,50 @@ fn tail_bits<S: Simd, K: Kernel>(simd: S, kernel: &K, haystack: &[u8], tail: &[u
     }
 }
 
-/// Returns match bits for both ends of a haystack shorter than [`BLOCK_BYTES`].
+/// Returns match bits for a haystack shorter than [`BLOCK_BYTES`], bit `i` for `haystack[i]`.
 ///
 /// General-purpose registers avoid store-forwarding stalls from a partially initialized vector
-/// buffer. The returned halves may overlap and only their lowest `staged_len` bits are valid.
-#[inline(always)]
-fn staged_ends_bits<S: Simd, K: Kernel>(
-    simd: S,
-    kernel: &K,
-    short_haystack: &[u8],
-) -> (u64, usize) {
-    /// Packs the first and last `N` bytes into one word.
-    #[inline]
-    fn ends<const N: usize>(haystack: &[u8]) -> u64 {
-        const { assert!(N <= 4) }
-        debug_assert!(haystack.len() >= N);
-
-        #[inline]
-        fn end<const N: usize>(bytes: &[u8]) -> u64 {
-            let mut buf = [0; 8];
-            buf[..N].copy_from_slice(bytes);
-            u64::from_le_bytes(buf)
-        }
-
-        let (first, last) = (&haystack[..N], &haystack[haystack.len() - N..]);
-        end::<N>(first) | end::<N>(last) << (N * 8)
-    }
-
-    let len = short_haystack.len();
-    debug_assert!(!short_haystack.is_empty() && len < BLOCK_BYTES);
-
-    let (words, staged_len) = match len {
-        8.. => {
-            let first = u64::from_le_bytes(*short_haystack.first_chunk::<8>().unwrap());
-            let last = u64::from_le_bytes(*short_haystack.last_chunk::<8>().unwrap());
-            ([first, last], 8)
-        }
-        4..8 => ([ends::<4>(short_haystack), 0], 4),
-        2..4 => ([ends::<2>(short_haystack), 0], 2),
-        0..2 => ([ends::<1>(short_haystack), 0], 1),
-    };
-    let words = [words[0].to_le(), words[1].to_le()];
-    let ends: u8x16<S> = u64x2::load_array(simd, words).bitcast();
-    (kernel.matches(ends).to_bitmask(), staged_len)
-}
-
-/// [`staged_ends_bits`] with the two ends slid back to the positions they were read from, for
-/// a caller that wants every match rather than the first.
+/// buffer. Below eight bytes, each loaded piece is shifted to its own lane before the compare;
+/// overlapping bytes are ORed with identical copies of themselves, so lanes `0..len` hold exactly
+/// the haystack and only the zero padding above them needs masking. Eight to fifteen bytes keep
+/// two overlapping `u64` loads, which go straight into the vector register, and slide the high
+/// half back after the movemask.
 #[inline(always)]
 fn short_tail_bits<S: Simd, K: Kernel>(simd: S, kernel: &K, short_haystack: &[u8]) -> u64 {
-    let len = short_haystack.len();
-    let (bits, staged_len) = staged_ends_bits(simd, kernel, short_haystack);
-    let keep_mask = !(u64::MAX << staged_len);
-    (bits & keep_mask) | (((bits >> staged_len) & keep_mask) << (len - staged_len))
+    let h = short_haystack;
+    let len = h.len();
+    debug_assert!(!h.is_empty() && len < BLOCK_BYTES);
+
+    if let (Some(first), Some(last)) = (h.first_chunk::<8>(), h.last_chunk::<8>()) {
+        let words = [
+            u64::from_le_bytes(*first).to_le(),
+            u64::from_le_bytes(*last).to_le(),
+        ];
+        let ends: u8x16<S> = u64x2::load_array(simd, words).bitcast();
+        let bits = kernel.matches(ends).to_bitmask();
+        // The low eight bits hold `h[..8]` and the next eight hold `h[len - 8..]`. Sliding the
+        // latter to bit `len - 8` drops everything above bit `len - 1`, and at `len == 8` both
+        // halves are the same bytes.
+        return (bits & 0xFF) | ((bits >> 8) & 0xFF) << (len - 8);
+    }
+
+    let word = match len {
+        4.. => {
+            let a = u32::from_le_bytes(*h.first_chunk::<4>().unwrap());
+            let b = u32::from_le_bytes(*h.last_chunk::<4>().unwrap());
+            // `b` lands on lanes `len - 4..len`, overlapping `a` with identical bytes.
+            u64::from(a) | u64::from(b) << (8 * (len - 4))
+        }
+        // Bytes `0`, `len / 2` and `len - 1` cover every byte of one to three, each on its own lane.
+        _ => {
+            let (mid, last) = (len / 2, len - 1);
+            u64::from(h[0]) | u64::from(h[mid]) << (8 * mid) | u64::from(h[last]) << (8 * last)
+        }
+    };
+    let staged: u8x16<S> = u64x2::load_array(simd, [word.to_le(), 0]).bitcast();
+    let bits = kernel.matches(staged).to_bitmask();
+    // Padding lanes hold zero, which matches some sets (a zero needle, negated kernels).
+    bits & !(u64::MAX << len)
 }
 
 /// Sums every lane of a vector.
@@ -688,6 +671,8 @@ pub(crate) fn scan_ops<S: Simd, K: Kernel>(simd: S) -> &'static ScanOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitset::{ByteRange, ByteSet};
+    use crate::search::BitsetLookup;
 
     #[test]
     fn staged_short_inputs_preserve_offsets() {
@@ -710,6 +695,227 @@ mod tests {
             }
         }
 
-        fearless_simd::dispatch!(Level::new(), simd => check(simd));
+        for level in test_levels() {
+            fearless_simd::dispatch!(level, simd => check(simd));
+        }
+    }
+
+    /// Every level this machine can run, including explicitly lowered x86 levels and the scalar
+    /// fallback.
+    fn test_levels() -> Vec<Level> {
+        let detected = Level::new();
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let lowered = [
+            detected.as_sse2().map(Level::Sse2),
+            detected.as_sse4_2().map(Level::Sse4_2),
+            detected.as_avx2().map(Level::Avx2),
+            detected.as_avx512().map(Level::Avx512),
+        ];
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let lowered: [Option<Level>; 0] = [];
+        [detected, Level::baseline(), Level::fallback()]
+            .into_iter()
+            .chain(lowered.into_iter().flatten())
+            .collect()
+    }
+
+    /// Small deterministic PRNG for subset sampling.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn reference_bits(haystack: &[u8], matches_byte: impl Fn(u8) -> bool) -> u64 {
+        let mut bits = 0;
+        for (i, &byte) in haystack.iter().enumerate() {
+            bits |= u64::from(matches_byte(byte)) << i;
+        }
+        bits
+    }
+
+    /// Bytes inside and outside the set, favoring the edge values `0` and `0xFF`.
+    fn hit_and_miss_bytes(matches_byte: impl Fn(u8) -> bool) -> (Vec<u8>, Vec<u8>) {
+        let (mut hits, mut misses) = (Vec::new(), Vec::new());
+        for byte in 0..=u8::MAX {
+            if matches_byte(byte) {
+                hits.push(byte);
+            } else {
+                misses.push(byte);
+            }
+        }
+        let pick = |bytes: Vec<u8>| -> Vec<u8> {
+            let mut picked: Vec<u8> = [bytes.first(), bytes.get(bytes.len() / 2), bytes.last()]
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            picked.dedup();
+            picked
+        };
+        (pick(hits), pick(misses))
+    }
+
+    /// Haystack bit patterns to try for `len` bytes: every subset up to ten bytes, a random
+    /// sample above that.
+    fn match_patterns(len: usize, rng: &mut XorShift) -> Vec<u64> {
+        if len <= 10 {
+            (0..1u64 << len).collect()
+        } else {
+            let all = !(u64::MAX << len);
+            let mut patterns = vec![0, all];
+            patterns.extend((0..len).map(|i| 1 << i));
+            patterns.extend((0..256).map(|_| rng.next() & all));
+            patterns
+        }
+    }
+
+    fn check_kernel<S: Simd, K: Kernel>(simd: S, kernel: &K, name: &str) {
+        let matches_byte = |byte| kernel.matches_byte(byte);
+        let (hits, misses) = hit_and_miss_bytes(matches_byte);
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut buffer = [0u8; 3 * BLOCK_BYTES];
+        for len in 1..BLOCK_BYTES {
+            if hits.is_empty() || misses.is_empty() {
+                // Every byte agrees; only zero padding could make a difference.
+                for &byte in hits.iter().chain(&misses) {
+                    let haystack = vec![byte; len];
+                    check_haystack(simd, kernel, &haystack, name, matches_byte);
+                }
+                continue;
+            }
+            for (n, pattern) in match_patterns(len, &mut rng).into_iter().enumerate() {
+                for (variant, &hit) in hits.iter().enumerate() {
+                    let miss = misses[variant % misses.len()];
+                    // Rotate the slice's position and the class of its surrounding bytes, so
+                    // neither an over-read nor a dropped byte goes unnoticed.
+                    let fill = if (n + variant) % 2 == 0 { hit } else { miss };
+                    let start = [0, 1, 7, BLOCK_BYTES][(n / 2 + variant) % 4];
+                    buffer.fill(fill);
+                    for (i, byte) in buffer[start..start + len].iter_mut().enumerate() {
+                        *byte = if pattern >> i & 1 == 1 { hit } else { miss };
+                    }
+                    let haystack = &buffer[start..start + len];
+                    check_haystack(simd, kernel, haystack, name, matches_byte);
+                }
+            }
+        }
+    }
+
+    fn check_haystack<S: Simd, K: Kernel>(
+        simd: S,
+        kernel: &K,
+        haystack: &[u8],
+        name: &str,
+        matches_byte: impl Fn(u8) -> bool,
+    ) {
+        let expected = reference_bits(haystack, matches_byte);
+        let first = (expected != 0).then(|| expected.trailing_zeros() as usize);
+        let last = (expected != 0).then(|| 63 - expected.leading_zeros() as usize);
+        let label = || format!("{name} at {:?}: {haystack:02x?}", simd.level());
+        assert_eq!(
+            short_tail_bits(simd, kernel, haystack),
+            expected,
+            "short_tail_bits {}",
+            label()
+        );
+        assert_eq!(
+            tail_bits(simd, kernel, haystack, haystack),
+            expected,
+            "tail_bits {}",
+            label()
+        );
+        assert_eq!(
+            first_match_short(simd, haystack, kernel),
+            first,
+            "first {}",
+            label()
+        );
+        assert_eq!(
+            last_match_short(simd, haystack, kernel),
+            last,
+            "last {}",
+            label()
+        );
+        assert_eq!(
+            count_all(simd, haystack, kernel),
+            expected.count_ones() as usize,
+            "count {}",
+            label()
+        );
+    }
+
+    fn byte_set(bytes: &[u8]) -> ByteSet {
+        let mut set = ByteSet::new();
+        for &byte in bytes {
+            set.add(byte);
+        }
+        set
+    }
+
+    #[test]
+    fn short_tail_bits_match_scalar_reference_for_every_kernel() {
+        fn check<S: Simd>(simd: S) {
+            for needle in [0, 1, b'x', 0x80, u8::MAX] {
+                let other = needle ^ 0x55;
+                check_kernel(simd, &kernels::AnyOf::new([needle]), "AnyOf<1>");
+                check_kernel(simd, &kernels::AnyOf::new([needle, other]), "AnyOf<2>");
+                check_kernel(
+                    simd,
+                    &kernels::AnyOf::new([needle, other, !needle]),
+                    "AnyOf<3>",
+                );
+                check_kernel(simd, &kernels::NotByte::new(needle), "NotByte");
+            }
+            for (start, last) in [
+                (0, 0),
+                (0, 9),
+                (b'0', b'9'),
+                (200, 255),
+                (255, 255),
+                (1, 254),
+            ] {
+                let range = ByteRange { start, last };
+                check_kernel(simd, &kernels::OneRange::new(range), "OneRange");
+            }
+            for members in [
+                &[0x00, 0x13, 0x25, 0x37][..],
+                &[0x01, 0x13, 0x25, 0x37, 0x49, 0x5B, 0x6D, 0x7F],
+                &[0xFF, 0xF0, 0x0F],
+                b"aeiouAEI",
+            ] {
+                let (lo, hi) = crate::extract_nibble_lookups(&byte_set(members))
+                    .expect("small set fits eight nibble groups");
+                check_kernel(simd, &kernels::SmallSet::new(lo, hi), "SmallSet");
+            }
+            for members in [
+                &[0x00, 0x10, 0x20, 0xF0][..],
+                &[0x03, 0x23, 0x53, 0xA3, 0xF3],
+                &[0xF0, 0xF1, 0xFF],
+                &[0x0F, 0xFF],
+            ] {
+                let table = crate::extract_fixed_nibble_table(members).unwrap();
+                check_kernel(simd, &kernels::FixedNibbleSet::new(table), "FixedNibbleSet");
+            }
+            for members in [
+                &[0u8, 3, 31, 64, 129, 200, 251, 255][..],
+                &[0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                &[],
+            ] {
+                let kernel = BitsetLookup::new(byte_set(members));
+                check_kernel(simd, &kernel, "BitsetLookup");
+                let kernel = BitsetLookup::new(!byte_set(members));
+                check_kernel(simd, &kernel, "!BitsetLookup");
+            }
+        }
+
+        for level in test_levels() {
+            fearless_simd::dispatch!(level, simd => check(simd));
+        }
     }
 }
