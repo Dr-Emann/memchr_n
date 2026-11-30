@@ -5,7 +5,7 @@ use criterion::{
 use memchr_n::{Backend, MemchrN};
 use std::cell::LazyCell;
 use std::hint::black_box;
-use std::ops::Deref;
+use std::ops::{Deref, RangeInclusive};
 use std::time::Duration;
 
 const SHERLOCK: &[u8] = include_bytes!("haystacks/sherlock/huge.txt");
@@ -587,12 +587,135 @@ fn bench_iterate(c: &mut Criterion) {
     group.finish();
 }
 
+/// Bytes in the L1-resident buffer that short haystacks are sliced from.
+const SHORT_BUFFER_BYTES: usize = 16 * 1024;
+/// Short haystacks searched per benchmark iteration.
+const SHORT_QUERIES: usize = 4096;
+
+/// A small deterministic PRNG, so every run searches the same slices.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// The AVX2 level, when it can be selected explicitly and the CPU has it.
+fn avx2_backend() -> Option<Backend> {
+    #[cfg(all(feature = "manual_level", target_arch = "x86_64"))]
+    if let Some(avx2) = fearless_simd::Level::new().as_avx2() {
+        return Some(Backend::Level(fearless_simd::Level::Avx2(avx2)));
+    }
+    None
+}
+
+/// A cache-line-aligned random buffer and the short slices of it one benchmark searches.
+struct ShortFixture {
+    buffer: AlignedHaystack,
+    /// `(offset, len)` of each slice.
+    queries: Vec<(usize, usize)>,
+    finder: MemchrN,
+}
+
+impl ShortFixture {
+    fn new(set: ByteSet, backend: Backend, lens: RangeInclusive<usize>, label: &str) -> Self {
+        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+        let buffer: Vec<u8> = (0..SHORT_BUFFER_BYTES).map(|_| rng.next() as u8).collect();
+        let buffer = AlignedHaystack::new(&buffer);
+        let span = (lens.end() - lens.start() + 1) as u64;
+        let queries: Vec<(usize, usize)> = (0..SHORT_QUERIES)
+            .map(|_| {
+                let len = lens.start() + (rng.next() % span) as usize;
+                let offset = (rng.next() % (SHORT_BUFFER_BYTES - len) as u64) as usize;
+                (offset, len)
+            })
+            .collect();
+        let finder = set.finder(backend);
+        if VERIFY {
+            for &(offset, len) in &queries {
+                verified_finder(set, backend, &buffer[offset..offset + len], label);
+            }
+        }
+        Self {
+            buffer,
+            queries,
+            finder,
+        }
+    }
+
+    /// Sums `op` over every slice, standing in for a miss with the slice length.
+    fn run(&self, op: impl Fn(&MemchrN, &[u8]) -> Option<usize>) -> usize {
+        let finder = black_box(&self.finder);
+        let mut acc = 0usize;
+        for &(offset, len) in &self.queries {
+            let haystack = black_box(&self.buffer[offset..offset + len]);
+            acc = acc.wrapping_add(op(finder, haystack).unwrap_or(len));
+        }
+        acc
+    }
+}
+
+/// Searches many sub-vector haystacks at random offsets of a random buffer.
+///
+/// Uniform lengths defeat the branch predictor on the size classes; fixed lengths show the
+/// predictable cost of each class. Throughput is per haystack, so the reported time is per call.
+fn bench_short(c: &mut Criterion) {
+    // Random bytes match a one-byte set about once in 256 bytes, so most searches miss.
+    let set = ByteSet::List(b"x");
+    let backends = [
+        ("auto", Some(Backend::Auto)),
+        ("swar", Some(Backend::Swar)),
+        ("avx2", avx2_backend()),
+    ];
+
+    let mut group = c.benchmark_group("short");
+    group.throughput(Throughput::Elements(SHORT_QUERIES as u64));
+    for (len_name, lens) in [
+        ("len-01-15", 1..=15),
+        ("len-03", 3..=3),
+        ("len-05", 5..=5),
+        ("len-07", 7..=7),
+        ("len-12", 12..=12),
+    ] {
+        for (backend_name, backend) in backends {
+            let Some(backend) = backend else {
+                continue;
+            };
+            let label = format!("{backend_name}/{len_name}");
+            let fixture = || ShortFixture::new(set, backend, lens.clone(), &label);
+            bench_lazy(
+                &mut group,
+                BenchmarkId::new("find", &label),
+                fixture,
+                |fixture| fixture.run(|finder, haystack| finder.find(haystack)),
+            );
+            bench_lazy(
+                &mut group,
+                BenchmarkId::new("rfind", &label),
+                fixture,
+                |fixture| fixture.run(|finder, haystack| finder.rfind(haystack)),
+            );
+            bench_lazy(
+                &mut group,
+                BenchmarkId::new("count", &label),
+                fixture,
+                |fixture| fixture.run(|finder, haystack| Some(finder.iter(haystack).count())),
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
         .sample_size(20)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2));
-    targets = bench_build, bench_find, bench_rfind, bench_count, bench_iterate
+    targets = bench_build, bench_find, bench_rfind, bench_count, bench_iterate, bench_short
 }
 criterion_main!(benches);
