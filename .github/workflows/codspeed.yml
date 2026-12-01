@@ -17,7 +17,10 @@ concurrency:
 jobs:
   benchmarks:
     name: Run benchmarks
-    runs-on: ubuntu-24.04
+    # Dedicated bare-metal machine with isolated cores and a fixed clock, so walltime
+    # measurements are stable between runs. Keep the job on this one label: results are only
+    # comparable to a baseline measured on the same machine.
+    runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -34,9 +37,9 @@ jobs:
         with:
           tool: cargo-codspeed
       - name: Build the benchmarks
-        run: cargo codspeed build --locked -m simulation
+        run: cargo codspeed build --locked -m walltime
       - name: Run the benchmarks
         uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
-          mode: simulation
-          run: cargo codspeed run -m simulation
+          mode: walltime
+          run: cargo codspeed run -m walltime

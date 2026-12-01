@@ -192,8 +192,9 @@ fn offset_sum(finder: &MemchrN, haystack: &[u8]) -> usize {
 
 /// Whether to check each benchmark's results against the scalar reference before measuring it.
 ///
-/// CodSpeed runs every benchmark under Valgrind, where the reference scans over Sherlock cost far
-/// more than the measurement itself. `cargo test --benches` still runs the checks natively.
+/// CodSpeed launches the binary once per benchmark, so the reference scans over Sherlock would be
+/// repeated for every benchmark and cost more than the measurement itself. CI still runs the
+/// checks natively with `cargo test --bench memchr_n`.
 const VERIFY: bool = !cfg!(codspeed);
 
 fn verified_finder(set: ByteSet, backend: Backend, haystack: &[u8], label: &str) -> MemchrN {
