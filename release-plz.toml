@@ -1,6 +1,6 @@
 [changelog]
 link_parsers = [
-    { pattern = "#(\\d+)", href = "https://github.com/Dr-Emann/memchr_n/issues/$1" },
+    { pattern = "#(\\d+)", href = "https://github.com/memchr-n/memchr-n/issues/$1" },
 ]
 commit_parsers = [
     { message = "^feat", group = "added" },
