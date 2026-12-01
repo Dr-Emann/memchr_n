@@ -17,7 +17,8 @@ concurrency:
 jobs:
   benchmarks:
     name: Run benchmarks
-    runs-on: ubuntu-24.04
+    # A fixed bare-metal machine, so every run measures on the same CPU.
+    runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -34,9 +35,9 @@ jobs:
         with:
           tool: cargo-codspeed
       - name: Build the benchmarks
-        run: cargo codspeed build --locked -m simulation
+        run: cargo codspeed build --locked -m walltime
       - name: Run the benchmarks
         uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
-          mode: simulation
-          run: cargo codspeed run -m simulation
+          mode: walltime
+          run: cargo codspeed run -m walltime
