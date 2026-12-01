@@ -587,25 +587,12 @@ fn bench_iterate(c: &mut Criterion) {
     group.finish();
 }
 
-/// CodSpeed's macro runner is quiet but billed per minute, and runs ~400 benchmarks back to back,
-/// so its windows are a quarter of the local ones.
-const WARM_UP: Duration = if cfg!(codspeed) {
-    Duration::from_millis(250)
-} else {
-    Duration::from_secs(1)
-};
-const MEASUREMENT: Duration = if cfg!(codspeed) {
-    Duration::from_millis(500)
-} else {
-    Duration::from_secs(2)
-};
-
 criterion_group! {
     name = benches;
     config = Criterion::default()
         .sample_size(20)
-        .warm_up_time(WARM_UP)
-        .measurement_time(MEASUREMENT);
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
     targets = bench_build, bench_find, bench_rfind, bench_count, bench_iterate
 }
 criterion_main!(benches);
