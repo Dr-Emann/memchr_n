@@ -67,3 +67,6 @@ jobs:
       - name: Run optimized tests
         if: matrix.toolchain == 'stable'
         run: cargo test --quiet --locked --release --all-features
+      - name: Verify benchmark results
+        if: matrix.toolchain == 'stable'
+        run: cargo test --quiet --locked --release --bench memchr_n
