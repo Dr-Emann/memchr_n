@@ -30,5 +30,5 @@ name = "memchr_n"
 harness = false
 
 [lints.rust]
-# cargo-codspeed builds the benchmarks with `--cfg codspeed`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(codspeed)"] }
+# cargo-codspeed builds the benchmarks with `--cfg codspeed_build` in every mode.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(codspeed_build)"] }

@@ -3,7 +3,8 @@ use criterion::{
     measurement::WallTime,
 };
 use memchr_n::{Backend, MemchrN};
-use std::cell::LazyCell;
+use std::cell::{LazyCell, RefCell};
+use std::collections::BTreeSet;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -192,10 +193,10 @@ fn offset_sum(finder: &MemchrN, haystack: &[u8]) -> usize {
 
 /// Whether to check each benchmark's results against the scalar reference before measuring it.
 ///
-/// CodSpeed launches the binary once per benchmark, so the reference scans over Sherlock would be
-/// repeated for every benchmark and cost more than the measurement itself. CI still runs the
+/// Skipped in CodSpeed builds (`cargo-codspeed` sets `--cfg codspeed_build` in every mode), where
+/// the reference scans over Sherlock can cost more than the measurement itself. CI still runs the
 /// checks natively with `cargo test --bench memchr_n`.
-const VERIFY: bool = !cfg!(codspeed);
+const VERIFY: bool = !cfg!(codspeed_build);
 
 fn verified_finder(set: ByteSet, backend: Backend, haystack: &[u8], label: &str) -> MemchrN {
     let finder = set.finder(backend);
@@ -251,20 +252,121 @@ fn verify_needles(needles: Needles, set: ByteSet, haystack: &[u8], label: &str) 
     );
 }
 
-/// Registers a benchmark whose fixture is built only when the benchmark is selected to run.
+/// The benchmarks CodSpeed measures, as `group/function[/parameter]` IDs.
 ///
-/// CodSpeed launches the binary once per benchmark with an exact filter, so eager setup would
-/// rebuild every group's fixtures for each of several hundred benchmarks.
-fn bench_lazy<S, O>(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    id: BenchmarkId,
-    setup: impl FnOnce() -> S,
-    mut routine: impl FnMut(&S) -> O,
-) {
-    let state = LazyCell::new(setup);
-    group.bench_function(id, |b| {
-        let state = &*state;
-        b.iter(|| routine(state))
+/// Local `cargo bench` runs the full matrix below for tuning; CodSpeed only tracks this subset for
+/// regressions. It covers each kernel once, at a short and a long length, plus a few `memchr`
+/// controls: if a control moves along with our numbers, the runner changed, not the code.
+const CODSPEED_BENCHES: &[&str] = &[
+    "build/one-byte",
+    "build/small-set",
+    "build/bitset-diagonal-9",
+    "find/memchr_n/one-byte/hit-064",
+    "find/memchr_n/one-byte/miss-128",
+    "find/memchr_n/one-byte/miss-65536",
+    "find/memchr/one-byte/miss-65536",
+    "find/memchr_n/not-byte/miss-65536",
+    "find/memchr_n/hex-16/miss-65536",
+    "find/memchr_n/bitset-diagonal-9/miss-65536",
+    "find/memchr_n/swar/miss-008",
+    "rfind/memchr_n/auto/one-byte/miss-065",
+    "rfind/memchr_n/auto/one-byte/miss-4096",
+    "rfind/memchr_n/swar/one-byte/miss-4096",
+    "rfind/memchr/one-byte/miss-4096",
+    "rfind/memchr_n/auto/hex-16/miss-4096",
+    "rfind/memchr_n/auto/bitset-diagonal-9/miss-4096",
+    "count/sherlock/memchr_n/rare-one",
+    "count/sherlock/memchr/rare-one",
+    "count/sherlock/memchr_n/common-three",
+    "count/sherlock/memchr_n/not-byte",
+    "count/sherlock/memchr_n/one-range",
+    "count/sherlock/memchr_n/small-set",
+    "count/sherlock/memchr_n/fixed-nibble",
+    "count/sherlock/memchr_n/hex-16",
+    "count/sherlock/memchr_n/hex-16/swar",
+    "count/sherlock/memchr_n/alnum-62",
+    "count/sherlock/memchr_n/bitset-diagonal-9",
+    "iterate/sherlock/memchr_n/common-one",
+    "iterate/sherlock/memchr/common-one",
+    "iterate/sherlock/memchr_n/hex-16",
+];
+
+thread_local! {
+    /// Every benchmark ID registered, so `check_codspeed_subset` can catch stale allowlist entries.
+    static REGISTERED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// A benchmark group that knows its name, so benchmarks can be matched against `CODSPEED_BENCHES`.
+struct Group<'a> {
+    name: &'static str,
+    inner: BenchmarkGroup<'a, WallTime>,
+}
+
+impl<'a> Group<'a> {
+    fn new(c: &'a mut Criterion, name: &'static str) -> Self {
+        Self {
+            name,
+            inner: c.benchmark_group(name),
+        }
+    }
+
+    fn throughput(&mut self, throughput: Throughput) {
+        self.inner.throughput(throughput);
+    }
+
+    /// Registers a benchmark whose fixture is built only when the benchmark is selected to run.
+    ///
+    /// CodSpeed's simulation mode launches the binary once per benchmark with an exact filter, so
+    /// eager setup would rebuild every group's fixtures for each benchmark. Under CodSpeed, benchmarks missing from
+    /// `CODSPEED_BENCHES` are not registered at all.
+    fn bench_lazy<S, O>(
+        &mut self,
+        function: &str,
+        parameter: Option<&str>,
+        setup: impl FnOnce() -> S,
+        mut routine: impl FnMut(&S) -> O,
+    ) {
+        let id = match parameter {
+            Some(parameter) => format!("{}/{function}/{parameter}", self.name),
+            None => format!("{}/{function}", self.name),
+        };
+        if cfg!(codspeed_build) && !CODSPEED_BENCHES.contains(&id.as_str()) {
+            return;
+        }
+        REGISTERED.with_borrow_mut(|registered| registered.insert(id));
+
+        let state = LazyCell::new(setup);
+        let routine = |b: &mut criterion::Bencher<'_>| {
+            let state = &*state;
+            b.iter(|| routine(state))
+        };
+        match parameter {
+            Some(parameter) => self
+                .inner
+                .bench_function(BenchmarkId::new(function, parameter), routine),
+            None => self.inner.bench_function(function, routine),
+        };
+    }
+
+    fn finish(self) {
+        self.inner.finish();
+    }
+}
+
+/// Fails the run if `CODSPEED_BENCHES` names a benchmark that no longer exists.
+fn check_codspeed_subset(_: &mut Criterion) {
+    if cfg!(codspeed_build) {
+        return;
+    }
+    REGISTERED.with_borrow(|registered| {
+        let stale: Vec<_> = CODSPEED_BENCHES
+            .iter()
+            .filter(|id| !registered.contains(**id))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "CODSPEED_BENCHES names unknown benchmarks: {stale:?}"
+        );
     });
 }
 
@@ -290,24 +392,29 @@ fn bench_build(c: &mut Criterion) {
         eprintln!("bitset-diagonal-9: {debug}");
     }
 
-    let mut group = c.benchmark_group("build");
+    let mut group = Group::new(c, "build");
     for &(name, case) in BUILD_CASES {
-        group.bench_function(name, |b| b.iter(|| black_box(case).finder(Backend::Auto)));
+        group.bench_lazy(
+            name,
+            None,
+            || (),
+            |()| black_box(case).finder(Backend::Auto),
+        );
     }
     group.finish();
 }
 
 fn bench_find_case(
-    group: &mut BenchmarkGroup<'_, WallTime>,
+    group: &mut Group<'_>,
     set: ByteSet,
     backend: Backend,
     haystack: impl Fn() -> Vec<u8> + Copy,
     label: &str,
     include_memchr: bool,
 ) {
-    bench_lazy(
-        group,
-        BenchmarkId::new(OURS, label),
+    group.bench_lazy(
+        OURS,
+        Some(label),
         || {
             let haystack = haystack();
             let finder = verified_finder(set, backend, &haystack, label);
@@ -321,9 +428,9 @@ fn bench_find_case(
     let Some(needles) = Needles::from_set(set) else {
         return;
     };
-    bench_lazy(
-        group,
-        BenchmarkId::new(THEIRS, label),
+    group.bench_lazy(
+        THEIRS,
+        Some(label),
         || {
             let haystack = haystack();
             verify_needles(needles, set, &haystack, label);
@@ -334,7 +441,7 @@ fn bench_find_case(
 }
 
 fn bench_find(c: &mut Criterion) {
-    let mut group = c.benchmark_group("find");
+    let mut group = Group::new(c, "find");
     let one_byte = ByteSet::List(b"x");
     for (name, offset) in [
         ("hit-000", Some(0usize)),
@@ -409,7 +516,7 @@ fn reverse_haystack(set: ByteSet, len: usize, offset: Option<usize>) -> Vec<u8> 
 }
 
 fn bench_rfind_case(
-    group: &mut BenchmarkGroup<'_, WallTime>,
+    group: &mut Group<'_>,
     set: ByteSet,
     len: usize,
     offset: Option<usize>,
@@ -417,9 +524,9 @@ fn bench_rfind_case(
 ) {
     for (backend_name, backend) in [("auto", Backend::Auto), ("swar", Backend::Swar)] {
         let label = format!("{backend_name}/{label}");
-        bench_lazy(
-            group,
-            BenchmarkId::new(OURS, &label),
+        group.bench_lazy(
+            OURS,
+            Some(&label),
             || {
                 let haystack = reverse_haystack(set, len, offset);
                 let finder = verified_finder(set, backend, &haystack, &label);
@@ -431,9 +538,9 @@ fn bench_rfind_case(
     let Some(needles) = Needles::from_set(set) else {
         return;
     };
-    bench_lazy(
-        group,
-        BenchmarkId::new(THEIRS, label),
+    group.bench_lazy(
+        THEIRS,
+        Some(label),
         || {
             let haystack = reverse_haystack(set, len, offset);
             verify_needles(needles, set, &haystack, label);
@@ -444,7 +551,7 @@ fn bench_rfind_case(
 }
 
 fn bench_rfind(c: &mut Criterion) {
-    let mut group = c.benchmark_group("rfind");
+    let mut group = Group::new(c, "rfind");
     let one_byte = ByteSet::List(b"x");
     for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
         for (name, offset) in [
@@ -487,30 +594,30 @@ fn bench_rfind(c: &mut Criterion) {
 }
 
 fn bench_count(c: &mut Criterion) {
-    let mut group = c.benchmark_group("count/sherlock");
+    let mut group = Group::new(c, "count/sherlock");
     group.throughput(Throughput::Bytes(SHERLOCK.len() as u64));
     for &(name, set) in COUNT_CASES {
-        bench_lazy(
-            &mut group,
-            BenchmarkId::new(OURS, name),
+        group.bench_lazy(
+            OURS,
+            Some(name),
             || verified_finder(set, Backend::Auto, SHERLOCK, name),
             |finder| black_box(finder).iter(black_box(SHERLOCK)).count(),
         );
         let Some(needles) = Needles::from_set(set) else {
             continue;
         };
-        bench_lazy(
-            &mut group,
-            BenchmarkId::new(THEIRS, name),
+        group.bench_lazy(
+            THEIRS,
+            Some(name),
             || verify_needles(needles, set, SHERLOCK, name),
             |()| black_box(needles).count(black_box(SHERLOCK)),
         );
     }
 
     let set = ByteSet::List(HEX_LOWER);
-    bench_lazy(
-        &mut group,
-        BenchmarkId::new(OURS, "hex-16/swar"),
+    group.bench_lazy(
+        OURS,
+        Some("hex-16/swar"),
         || verified_finder(set, Backend::Swar, SHERLOCK, "hex-16/swar"),
         |finder| black_box(finder).iter(black_box(SHERLOCK)).count(),
     );
@@ -518,21 +625,21 @@ fn bench_count(c: &mut Criterion) {
 }
 
 fn bench_iterate(c: &mut Criterion) {
-    let mut group = c.benchmark_group("iterate/sherlock");
+    let mut group = Group::new(c, "iterate/sherlock");
     group.throughput(Throughput::Bytes(SHERLOCK.len() as u64));
     for &(name, set) in ITERATE_CASES {
-        bench_lazy(
-            &mut group,
-            BenchmarkId::new(OURS, name),
+        group.bench_lazy(
+            OURS,
+            Some(name),
             || verified_finder(set, Backend::Auto, SHERLOCK, name),
             |finder| offset_sum(black_box(finder), black_box(SHERLOCK)),
         );
         let Some(needles) = Needles::from_set(set) else {
             continue;
         };
-        bench_lazy(
-            &mut group,
-            BenchmarkId::new(THEIRS, name),
+        group.bench_lazy(
+            THEIRS,
+            Some(name),
             || verify_needles(needles, set, SHERLOCK, name),
             |()| black_box(needles).offset_sum(black_box(SHERLOCK)),
         );
@@ -546,6 +653,6 @@ criterion_group! {
         .sample_size(20)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2));
-    targets = bench_build, bench_find, bench_rfind, bench_count, bench_iterate
+    targets = bench_build, bench_find, bench_rfind, bench_count, bench_iterate, check_codspeed_subset
 }
 criterion_main!(benches);
