@@ -5,6 +5,7 @@ use criterion::{
 use memchr_n::{Backend, MemchrN};
 use std::cell::LazyCell;
 use std::hint::black_box;
+use std::ops::Deref;
 use std::time::Duration;
 
 const SHERLOCK: &[u8] = include_bytes!("haystacks/sherlock/huge.txt");
@@ -267,6 +268,41 @@ fn bench_lazy<S, O>(
     });
 }
 
+const CACHE_LINE: usize = 64;
+
+/// A copy of a haystack whose first byte sits on a cache-line boundary.
+///
+/// CodSpeed's simulator measures one call on a cold cache and counts a load that straddles two
+/// lines as a single miss. Wherever the allocator happened to place a haystack could otherwise
+/// halve or double the simulated cost of the vector paths.
+struct AlignedHaystack {
+    storage: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl AlignedHaystack {
+    fn new(bytes: &[u8]) -> Self {
+        let mut storage = vec![0; bytes.len() + CACHE_LINE - 1];
+        let misalignment = storage.as_ptr() as usize % CACHE_LINE;
+        let start = (CACHE_LINE - misalignment) % CACHE_LINE;
+        storage[start..start + bytes.len()].copy_from_slice(bytes);
+        Self {
+            storage,
+            start,
+            len: bytes.len(),
+        }
+    }
+}
+
+impl Deref for AlignedHaystack {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.storage[self.start..self.start + self.len]
+    }
+}
+
 fn planted_haystack(set: ByteSet, offset: Option<usize>) -> [u8; 128] {
     let mut haystack = [b'.'; 128];
     let Some(offset) = offset else {
@@ -308,7 +344,7 @@ fn bench_find_case(
         group,
         BenchmarkId::new(OURS, label),
         || {
-            let haystack = haystack();
+            let haystack = AlignedHaystack::new(&haystack());
             let finder = verified_finder(set, backend, &haystack, label);
             (haystack, finder)
         },
@@ -324,7 +360,7 @@ fn bench_find_case(
         group,
         BenchmarkId::new(THEIRS, label),
         || {
-            let haystack = haystack();
+            let haystack = AlignedHaystack::new(&haystack());
             verify_needles(needles, set, &haystack, label);
             haystack
         },
@@ -420,7 +456,7 @@ fn bench_rfind_case(
             group,
             BenchmarkId::new(OURS, &label),
             || {
-                let haystack = reverse_haystack(set, len, offset);
+                let haystack = AlignedHaystack::new(&reverse_haystack(set, len, offset));
                 let finder = verified_finder(set, backend, &haystack, &label);
                 (haystack, finder)
             },
@@ -434,7 +470,7 @@ fn bench_rfind_case(
         group,
         BenchmarkId::new(THEIRS, label),
         || {
-            let haystack = reverse_haystack(set, len, offset);
+            let haystack = AlignedHaystack::new(&reverse_haystack(set, len, offset));
             verify_needles(needles, set, &haystack, label);
             haystack
         },
@@ -485,6 +521,18 @@ fn bench_rfind(c: &mut Criterion) {
     group.finish();
 }
 
+fn sherlock_finder(set: ByteSet, backend: Backend, label: &str) -> (AlignedHaystack, MemchrN) {
+    let haystack = AlignedHaystack::new(SHERLOCK);
+    let finder = verified_finder(set, backend, &haystack, label);
+    (haystack, finder)
+}
+
+fn sherlock_needles(needles: Needles, set: ByteSet, label: &str) -> AlignedHaystack {
+    let haystack = AlignedHaystack::new(SHERLOCK);
+    verify_needles(needles, set, &haystack, label);
+    haystack
+}
+
 fn bench_count(c: &mut Criterion) {
     let mut group = c.benchmark_group("count/sherlock");
     group.throughput(Throughput::Bytes(SHERLOCK.len() as u64));
@@ -492,8 +540,8 @@ fn bench_count(c: &mut Criterion) {
         bench_lazy(
             &mut group,
             BenchmarkId::new(OURS, name),
-            || verified_finder(set, Backend::Auto, SHERLOCK, name),
-            |finder| black_box(finder).iter(black_box(SHERLOCK)).count(),
+            || sherlock_finder(set, Backend::Auto, name),
+            |(haystack, finder)| black_box(finder).iter(black_box(haystack)).count(),
         );
         let Some(needles) = Needles::from_set(set) else {
             continue;
@@ -501,8 +549,8 @@ fn bench_count(c: &mut Criterion) {
         bench_lazy(
             &mut group,
             BenchmarkId::new(THEIRS, name),
-            || verify_needles(needles, set, SHERLOCK, name),
-            |()| black_box(needles).count(black_box(SHERLOCK)),
+            || sherlock_needles(needles, set, name),
+            |haystack| black_box(needles).count(black_box(haystack)),
         );
     }
 
@@ -510,8 +558,8 @@ fn bench_count(c: &mut Criterion) {
     bench_lazy(
         &mut group,
         BenchmarkId::new(OURS, "hex-16/swar"),
-        || verified_finder(set, Backend::Swar, SHERLOCK, "hex-16/swar"),
-        |finder| black_box(finder).iter(black_box(SHERLOCK)).count(),
+        || sherlock_finder(set, Backend::Swar, "hex-16/swar"),
+        |(haystack, finder)| black_box(finder).iter(black_box(haystack)).count(),
     );
     group.finish();
 }
@@ -523,8 +571,8 @@ fn bench_iterate(c: &mut Criterion) {
         bench_lazy(
             &mut group,
             BenchmarkId::new(OURS, name),
-            || verified_finder(set, Backend::Auto, SHERLOCK, name),
-            |finder| offset_sum(black_box(finder), black_box(SHERLOCK)),
+            || sherlock_finder(set, Backend::Auto, name),
+            |(haystack, finder)| offset_sum(black_box(finder), black_box(haystack)),
         );
         let Some(needles) = Needles::from_set(set) else {
             continue;
@@ -532,8 +580,8 @@ fn bench_iterate(c: &mut Criterion) {
         bench_lazy(
             &mut group,
             BenchmarkId::new(THEIRS, name),
-            || verify_needles(needles, set, SHERLOCK, name),
-            |()| black_box(needles).offset_sum(black_box(SHERLOCK)),
+            || sherlock_needles(needles, set, name),
+            |haystack| black_box(needles).offset_sum(black_box(haystack)),
         );
     }
     group.finish();
